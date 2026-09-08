@@ -25,3 +25,6 @@ htmlcov/
 .DS_Store
 .idea/
 .vscode/
+
+# Agent Scaffold
+PLAN.md
