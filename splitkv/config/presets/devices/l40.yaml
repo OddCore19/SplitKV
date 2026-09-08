@@ -1,0 +1,5 @@
+# NVIDIA L40 设备预设（示意值，后续用真实 profile 校准）
+name: l40
+prefill_tokens_per_s: 1500
+decode_tokens_per_s: 20
+hbm_gb: 48

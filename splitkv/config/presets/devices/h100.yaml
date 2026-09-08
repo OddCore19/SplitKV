@@ -1,0 +1,5 @@
+# NVIDIA H100 设备预设（示意值，后续用真实 profile 校准）
+name: h100
+prefill_tokens_per_s: 4000
+decode_tokens_per_s: 40
+hbm_gb: 80

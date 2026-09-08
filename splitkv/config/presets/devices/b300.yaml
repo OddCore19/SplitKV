@@ -1,0 +1,5 @@
+# NVIDIA B300 设备预设（示意值，后续用真实 profile 校准）
+name: b300
+prefill_tokens_per_s: 7000
+decode_tokens_per_s: 70
+hbm_gb: 288
