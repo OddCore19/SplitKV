@@ -23,7 +23,6 @@ TODO(week1.5)：实现四个基线策略的 ``schedule`` 方法体。
 
 from __future__ import annotations
 
-from typing import Optional
 from hashlib import md5
 
 from ..core.domain import (
@@ -46,12 +45,13 @@ def _workers_of_role(snapshot: ClusterSnapshot, role: WorkerRole) -> list[Worker
     return [w for w in snapshot.workers if w.role is role]
 
 
-def _report(snapshot: ClusterSnapshot, worker_id: str) -> Optional[WorkerReport]:
-    """按 worker_id 查动态遥测报告；无则返回 None（调用方按保守处理）。"""
-    for r in snapshot.reports:
-        if r.worker_id == worker_id:
-            return r
-    return None
+def _report_index(snapshot: ClusterSnapshot) -> dict[str, WorkerReport]:
+    """把 reports 一次性转成 ``{worker_id: WorkerReport}``，供 O(1) 查询。
+
+    不要在每个 min/max 的 key 函数里调 O(N) 的线性扫描（那会变成 O(N^2)）。
+    每个 ``schedule`` 调用开头建一次索引即可。
+    """
+    return {r.worker_id: r for r in snapshot.reports}
 
 
 def _plan(
@@ -116,54 +116,41 @@ class PowerOfTwo(SchedulingPolicy):
         return int(md5(repr(obj).encode()).hexdigest(), 16)
 
     def schedule(self, request: Request, snapshot: ClusterSnapshot) -> SchedulingDecision:
-        # TODO(你来实现)：
-        # 1. 用 hash((request.request_id, snapshot.observed_at)) 派生两个候选索引
-        #    （对 prefill worker 列表取模；两个索引不同时重复取）
-        # 2. prefill 候选比较 queued_prompt_tokens，取小者；缺报告则视为 +inf
-        # 3. decode 候选比较 free_kv_blocks，取大者（越空越好）；缺报告视为 -inf
-        # 4. 无 worker 则 Rejection；否则 _plan(...)
         prefill_workers = _workers_of_role(snapshot, WorkerRole.PREFILL)
         decode_workers = _workers_of_role(snapshot, WorkerRole.DECODE)
+        if not prefill_workers or not decode_workers:
+            return Rejection(reason=RejectionReason.NO_FEASIBLE_PAIR)
 
+        reports = _report_index(snapshot)
         h0 = self._stable_hash((request.request_id, snapshot.observed_at, 0))
         h1 = self._stable_hash((request.request_id, snapshot.observed_at, 1))
 
-        # 得到候选对指针：对P/D队列长度分别取模，处理conflict
-        pw_cand1 = h0 % len(prefill_workers) if prefill_workers else None
-        pw_cand2 = h1 % len(prefill_workers) if prefill_workers else None
+        # 每个角色抽两个候选索引；冲突时错开一位（此时列表必非空，索引必为 int）
+        pw_cand1 = h0 % len(prefill_workers)
+        pw_cand2 = h1 % len(prefill_workers)
         if pw_cand1 == pw_cand2 and len(prefill_workers) > 1:
             pw_cand2 = (pw_cand1 + 1) % len(prefill_workers)
 
-        dw_cand1 = h0 % len(decode_workers) if decode_workers else None
-        dw_cand2 = h1 % len(decode_workers) if decode_workers else None
+        dw_cand1 = h0 % len(decode_workers)
+        dw_cand2 = h1 % len(decode_workers)
         if dw_cand1 == dw_cand2 and len(decode_workers) > 1:
             dw_cand2 = (dw_cand1 + 1) % len(decode_workers)
 
-        # 比较P负载
-        if pw_cand1 is not None and pw_cand2 is not None:
-            pw1 = prefill_workers[pw_cand1]
-            pw2 = prefill_workers[pw_cand2]
-            q1 = pw1.queued_prompt_tokens if pw1.queued_prompt_tokens is not None else float('inf')
-            q2 = pw2.queued_prompt_tokens if pw2.queued_prompt_tokens is not None else float('inf')
-            pw_idx = pw_cand1 if q1 <= q2 else pw_cand2
-        else:
-            pw_idx = pw_cand1 or pw_cand2
+        # prefill：选 queued_prompt_tokens 较小者
+        pw1_id = prefill_workers[pw_cand1].worker_id
+        pw2_id = prefill_workers[pw_cand2].worker_id
+        rep1, rep2 = reports.get(pw1_id), reports.get(pw2_id)
+        q1 = rep1.queued_prompt_tokens if rep1 and rep1.queued_prompt_tokens is not None else float("inf")
+        q2 = rep2.queued_prompt_tokens if rep2 and rep2.queued_prompt_tokens is not None else float("inf")
+        prefill_id = pw1_id if q1 <= q2 else pw2_id
 
-        # 比较D负载
-        if dw_cand1 is not None and dw_cand2 is not None:
-            dw1 = decode_workers[dw_cand1]
-            dw2 = decode_workers[dw_cand2]
-            f1 = dw1.free_kv_blocks if dw1.free_kv_blocks is not None else float('-inf')
-            f2 = dw2.free_kv_blocks if dw2.free_kv_blocks is not None else float('-inf')
-            dw_idx = dw_cand1 if f1 >= f2 else dw_cand2
-        else:
-            dw_idx = dw_cand1 or dw_cand2
-
-        prefill_id = prefill_workers[pw_idx].worker_id if pw_idx is not None else None
-        decode_id = decode_workers[dw_idx].worker_id if dw_idx is not None else None
-
-        if prefill_id is None or decode_id is None:
-            return Rejection(reason=RejectionReason.NO_FEASIBLE_PAIR)
+        # decode：选 free_kv_blocks 较大者（越空越好）
+        dw1_id = decode_workers[dw_cand1].worker_id
+        dw2_id = decode_workers[dw_cand2].worker_id
+        rep1, rep2 = reports.get(dw1_id), reports.get(dw2_id)
+        f1 = rep1.free_kv_blocks if rep1 and rep1.free_kv_blocks is not None else float("-inf")
+        f2 = rep2.free_kv_blocks if rep2 and rep2.free_kv_blocks is not None else float("-inf")
+        decode_id = dw1_id if f1 >= f2 else dw2_id
 
         return _plan(prefill_id, decode_id, reason="power_of_two")
 
@@ -179,7 +166,38 @@ class LeastQueue(SchedulingPolicy):
         # 1. 遍历所有 prefill worker，按 queued_prompt_tokens 取最小（缺报告按 +inf）
         # 2. 遍历所有 decode worker，按 free_kv_blocks 取最大（缺报告按 -inf）
         # 3. 无 worker 则 Rejection；否则 _plan(...)
-        raise NotImplementedError
+        prefill_workers = _workers_of_role(snapshot, WorkerRole.PREFILL)
+        decode_workers = _workers_of_role(snapshot, WorkerRole.DECODE)
+        reports = _report_index(snapshot)
+
+        pw_idx = None
+        dw_idx = None
+
+        if prefill_workers:
+            def _pw_load(w: Worker) -> float:
+                rep = reports.get(w.worker_id)
+                if rep and rep.queued_prompt_tokens is not None:
+                    return float(rep.queued_prompt_tokens)
+                return float("inf")
+
+            pw_idx = min(range(len(prefill_workers)), key=lambda i: _pw_load(prefill_workers[i]))
+
+        if decode_workers:
+            def _dw_load(w: Worker) -> float:
+                rep = reports.get(w.worker_id)
+                if rep and rep.free_kv_blocks is not None:
+                    return float(rep.free_kv_blocks)
+                return float("-inf")
+
+            dw_idx = max(range(len(decode_workers)), key=lambda i: _dw_load(decode_workers[i]))
+
+        prefill_id = prefill_workers[pw_idx].worker_id if pw_idx is not None else None
+        decode_id = decode_workers[dw_idx].worker_id if dw_idx is not None else None
+
+        if prefill_id is None or decode_id is None:
+            return Rejection(reason=RejectionReason.NO_FEASIBLE_PAIR)
+
+        return _plan(prefill_id, decode_id, reason="least_queue")
 
 
 class CacheAware(SchedulingPolicy):
@@ -198,4 +216,19 @@ class CacheAware(SchedulingPolicy):
         # 2. 无缓存命中时退化：prefill 取首个 worker
         # 3. decode 取首个 worker（Week 1 不做 decode 缓存感知）
         # 4. 无 worker 则 Rejection；否则 _plan(...)
-        raise NotImplementedError
+        prefill_workers = _workers_of_role(snapshot, WorkerRole.PREFILL)
+        pw_ids = [w.worker_id for w in prefill_workers]
+        prefix_matched_obs = [obs for obs in snapshot.cache if obs.worker_id in pw_ids and obs.reusable_tokens is not None]
+        # TODO: 3.x 细化token级排序
+        if prefix_matched_obs:
+            prefill_id = max(prefix_matched_obs, key=lambda ob: ob.reusable_tokens).worker_id
+        else:
+            prefill_id = prefill_workers[0].worker_id if prefill_workers else None
+        # TODO: 3.x 细化 decode 选择策略，例如考虑缓存命中或负载情况
+        decode_workers = _workers_of_role(snapshot, WorkerRole.DECODE)
+        decode_id = decode_workers[0].worker_id if decode_workers else None
+
+        if prefill_id is None or decode_id is None:
+            return Rejection(reason=RejectionReason.NO_FEASIBLE_PAIR)
+
+        return _plan(prefill_id, decode_id, reason="cache_aware")

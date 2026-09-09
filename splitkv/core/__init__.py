@@ -27,6 +27,7 @@ from .domain import (
 )
 from .interface import SchedulingDecision, SchedulingPolicy
 from .environment import CacheConfig, DeviceSpec, Environment
+from .cache import reusable_tokens
 
 __all__ = [
     "CacheConfig",
@@ -53,4 +54,5 @@ __all__ = [
     "Worker",
     "WorkerReport",
     "WorkerRole",
+    "reusable_tokens",
 ]
