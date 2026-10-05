@@ -28,8 +28,10 @@ from .domain import (
 from .interface import SchedulingDecision, SchedulingPolicy
 from .environment import CacheConfig, DeviceSpec, Environment
 from .cache import reusable_tokens
+from .performance import AnalyticPerformanceModel, PerformanceModel
 
 __all__ = [
+    "AnalyticPerformanceModel",
     "CacheConfig",
     "CacheObservation",
     "CacheReadiness",
@@ -43,6 +45,7 @@ __all__ = [
     "LifecycleState",
     "Link",
     "PhaseCostEstimate",
+    "PerformanceModel",
     "Rejection",
     "RejectionReason",
     "Request",

@@ -34,24 +34,10 @@ from ..core.domain import (
     Request,
     ReuseAction,
     Worker,
-    WorkerReport,
     WorkerRole,
 )
 from ..core.interface import SchedulingDecision, SchedulingPolicy
-
-
-def _workers_of_role(snapshot: ClusterSnapshot, role: WorkerRole) -> list[Worker]:
-    """从快照过滤出指定角色的静态 worker（保序）。"""
-    return [w for w in snapshot.workers if w.role is role]
-
-
-def _report_index(snapshot: ClusterSnapshot) -> dict[str, WorkerReport]:
-    """把 reports 一次性转成 ``{worker_id: WorkerReport}``，供 O(1) 查询。
-
-    不要在每个 min/max 的 key 函数里调 O(N) 的线性扫描（那会变成 O(N^2)）。
-    每个 ``schedule`` 调用开头建一次索引即可。
-    """
-    return {r.worker_id: r for r in snapshot.reports}
+from .common import report_index, workers_of_role
 
 
 def _plan(
@@ -87,12 +73,12 @@ class RoundRobin(SchedulingPolicy):
         # 2. 同理选 decode worker（用 self._decode_seq）
         # 3. 若无 prefill 或无 decode，返回 Rejection(RejectionReason.NO_FEASIBLE_PAIR)
         # 4. 返回 _plan(prefill_id, decode_id, reason="round_robin")
-        prefill_workers = _workers_of_role(snapshot, WorkerRole.PREFILL)
+        prefill_workers = workers_of_role(snapshot, WorkerRole.PREFILL)
         pw_idx = self._prefill_seq % len(prefill_workers) if prefill_workers else None
         self._prefill_seq += 1
         prefill_id = prefill_workers[pw_idx].worker_id if pw_idx is not None else None
 
-        decode_workers = _workers_of_role(snapshot, WorkerRole.DECODE)
+        decode_workers = workers_of_role(snapshot, WorkerRole.DECODE)
         dw_idx = self._decode_seq % len(decode_workers) if decode_workers else None
         self._decode_seq += 1
         decode_id = decode_workers[dw_idx].worker_id if dw_idx is not None else None
@@ -116,12 +102,12 @@ class PowerOfTwo(SchedulingPolicy):
         return int(md5(repr(obj).encode()).hexdigest(), 16)
 
     def schedule(self, request: Request, snapshot: ClusterSnapshot) -> SchedulingDecision:
-        prefill_workers = _workers_of_role(snapshot, WorkerRole.PREFILL)
-        decode_workers = _workers_of_role(snapshot, WorkerRole.DECODE)
+        prefill_workers = workers_of_role(snapshot, WorkerRole.PREFILL)
+        decode_workers = workers_of_role(snapshot, WorkerRole.DECODE)
         if not prefill_workers or not decode_workers:
             return Rejection(reason=RejectionReason.NO_FEASIBLE_PAIR)
 
-        reports = _report_index(snapshot)
+        reports = report_index(snapshot)
         h0 = self._stable_hash((request.request_id, snapshot.observed_at, 0))
         h1 = self._stable_hash((request.request_id, snapshot.observed_at, 1))
 
@@ -166,9 +152,9 @@ class LeastQueue(SchedulingPolicy):
         # 1. 遍历所有 prefill worker，按 queued_prompt_tokens 取最小（缺报告按 +inf）
         # 2. 遍历所有 decode worker，按 free_kv_blocks 取最大（缺报告按 -inf）
         # 3. 无 worker 则 Rejection；否则 _plan(...)
-        prefill_workers = _workers_of_role(snapshot, WorkerRole.PREFILL)
-        decode_workers = _workers_of_role(snapshot, WorkerRole.DECODE)
-        reports = _report_index(snapshot)
+        prefill_workers = workers_of_role(snapshot, WorkerRole.PREFILL)
+        decode_workers = workers_of_role(snapshot, WorkerRole.DECODE)
+        reports = report_index(snapshot)
 
         pw_idx = None
         dw_idx = None
@@ -216,7 +202,7 @@ class CacheAware(SchedulingPolicy):
         # 2. 无缓存命中时退化：prefill 取首个 worker
         # 3. decode 取首个 worker（Week 1 不做 decode 缓存感知）
         # 4. 无 worker 则 Rejection；否则 _plan(...)
-        prefill_workers = _workers_of_role(snapshot, WorkerRole.PREFILL)
+        prefill_workers = workers_of_role(snapshot, WorkerRole.PREFILL)
         pw_ids = [w.worker_id for w in prefill_workers]
         prefix_matched_obs = [obs for obs in snapshot.cache if obs.worker_id in pw_ids and obs.reusable_tokens is not None]
         # TODO: 3.x 细化token级排序
@@ -225,7 +211,7 @@ class CacheAware(SchedulingPolicy):
         else:
             prefill_id = prefill_workers[0].worker_id if prefill_workers else None
         # TODO: 3.x 细化 decode 选择策略，例如考虑缓存命中或负载情况
-        decode_workers = _workers_of_role(snapshot, WorkerRole.DECODE)
+        decode_workers = workers_of_role(snapshot, WorkerRole.DECODE)
         decode_id = decode_workers[0].worker_id if decode_workers else None
 
         if prefill_id is None or decode_id is None:

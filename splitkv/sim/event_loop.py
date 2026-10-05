@@ -46,6 +46,7 @@ from ..core.domain import (
 )
 from ..core.environment import Environment
 from ..core.interface import SchedulingPolicy
+from ..core.performance import AnalyticPerformanceModel, PerformanceModel
 
 
 class EventKind(str, Enum):
@@ -210,18 +211,26 @@ class Simulator:
     terminal 的最小闭环，并用 Round Robin / Least Queue 输出基本指标。
     """
 
-    def __init__(self, policy: SchedulingPolicy, env: Environment, seed: int = 0) -> None:
+    def __init__(
+        self,
+        policy: SchedulingPolicy,
+        env: Environment,
+        perf_model: Optional[PerformanceModel] = None,
+        seed: int = 0,
+    ) -> None:
         """构造模拟器。
 
         Args:
             policy: 调度策略（纯决策，见 interface.py）。
             env: 部署环境（来自 config loader，静态，运行时不变）。
+            perf_model: 性能模型（可插拔，默认最简解析式）。框架差异封装在此。
             seed: 随机种子，保证确定性可复现。
 
         运行态（可变）在事件 handler 中演化，``snapshot()`` 只做投影。
         """
         self.policy = policy
         self.env = env
+        self.perf: PerformanceModel = perf_model or AnalyticPerformanceModel()
         self.now: Timestamp = 0.0
         self.queue = EventQueue()
         self.rng = random.Random(seed)
@@ -337,7 +346,9 @@ class Simulator:
             req_state.prefill_worker_id = result.prefill_worker_id
             req_state.decode_worker_id = result.decode_worker_id
             req_state.prefill_start = self.now
-            prefill_time = 10  # TODO: 1.6 性能模型估算
+            prefill_time = self.perf.prefill_seconds(
+                request, self.workers[result.prefill_worker_id], self.env
+            )
             self.schedule(
                 delay=prefill_time,
                 kind=EventKind.PREFILL_COMPLETE,
@@ -359,7 +370,9 @@ class Simulator:
         req_state.prefill_end = self.now
         req_state.decode_start = self.now
         req_state.state = LifecycleState.DECODING  # TODO: 2.x 添加传输成本
-        decode_time = 10  # TODO: 1.6 性能模型估算 - 2.x 添加传输成本
+        decode_time = self.perf.decode_seconds(
+            req_state.request, self.workers[req_state.decode_worker_id], self.env
+        )
         self.schedule(
             delay=decode_time,
             kind=EventKind.DECODE_COMPLETE,
