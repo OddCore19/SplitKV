@@ -61,10 +61,10 @@ def snapshot(env) -> ClusterSnapshot:
     )
     cache = (
         CacheObservation(
-            worker_id="p0", prefix_id="blk1", reusable_tokens=100, tier=CacheTier.L1_GPU
+            worker_id="p0", prefix_id="blk0", token_length=100, tier=CacheTier.L1_GPU
         ),
         CacheObservation(
-            worker_id="d0", prefix_id="blk1", reusable_tokens=999, tier=CacheTier.L1_GPU
+            worker_id="d0", prefix_id="blk0", token_length=999, tier=CacheTier.L1_GPU
         ),
     )
     return ClusterSnapshot(

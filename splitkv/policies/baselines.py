@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from hashlib import md5
 
+from ..core.cache import reusable_tokens
 from ..core.domain import (
     ClusterSnapshot,
     DecisionBreakdown,
@@ -187,30 +188,28 @@ class LeastQueue(SchedulingPolicy):
 
 
 class CacheAware(SchedulingPolicy):
-    """近似 Cache Aware：缓存亲和，忽略负载。
+    """Cache Aware：缓存亲和，忽略负载。
 
-    选已缓存"最长匹配前缀"的 prefill worker；decode 退化到任意（轮转或首个）。
-    "近似"指快照里的 cache 观测是近似值：无精确 reusable_tokens 时降级为
-    不含缓存偏好。
+    用精确前缀匹配（:func:`splitkv.core.cache.reusable_tokens`）选可复用 token
+    最多的 prefill worker；无命中退化到首个。decode 取首个（本基线不做 decode
+    缓存感知）。
     """
 
     def schedule(self, request: Request, snapshot: ClusterSnapshot) -> SchedulingDecision:
-        # TODO(你来实现)：
-        # 1. 在 snapshot.cache 里找与 request.prefix_ids 匹配、且 reusable_tokens
-        #    最大的 prefill worker（匹配逻辑 Week 3 再精确化，这里先用最大
-        #    reusable_tokens 做近似）
-        # 2. 无缓存命中时退化：prefill 取首个 worker
-        # 3. decode 取首个 worker（Week 1 不做 decode 缓存感知）
-        # 4. 无 worker 则 Rejection；否则 _plan(...)
         prefill_workers = workers_of_role(snapshot, WorkerRole.PREFILL)
-        pw_ids = [w.worker_id for w in prefill_workers]
-        prefix_matched_obs = [obs for obs in snapshot.cache if obs.worker_id in pw_ids and obs.reusable_tokens is not None]
-        # TODO: 3.x 细化token级排序
-        if prefix_matched_obs:
-            prefill_id = max(prefix_matched_obs, key=lambda ob: ob.reusable_tokens).worker_id
-        else:
-            prefill_id = prefill_workers[0].worker_id if prefill_workers else None
-        # TODO: 3.x 细化 decode 选择策略，例如考虑缓存命中或负载情况
+        best_id = None
+        best_reuse = 0
+        for w in prefill_workers:
+            obs = tuple(o for o in snapshot.cache if o.worker_id == w.worker_id)
+            reuse = reusable_tokens(request, obs)
+            if reuse > best_reuse:
+                best_reuse = reuse
+                best_id = w.worker_id
+        prefill_id = (
+            best_id
+            if best_id is not None
+            else (prefill_workers[0].worker_id if prefill_workers else None)
+        )
         decode_workers = workers_of_role(snapshot, WorkerRole.DECODE)
         decode_id = decode_workers[0].worker_id if decode_workers else None
 

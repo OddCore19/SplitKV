@@ -67,8 +67,8 @@ def test_least_queue_picks_max_free_kv_decode(env, sample_request):
 def test_cache_aware_filters_to_prefill_workers(env, sample_request):
     # decode worker 上 reusable 明显更高，但不应被选作 prefill
     cache = (
-        CacheObservation(worker_id="p0", prefix_id="blk1", reusable_tokens=50, tier=CacheTier.L1_GPU),
-        CacheObservation(worker_id="d0", prefix_id="blk1", reusable_tokens=9999, tier=CacheTier.L1_GPU),
+        CacheObservation(worker_id="p0", prefix_id="blk0", token_length=50, tier=CacheTier.L1_GPU),
+        CacheObservation(worker_id="d0", prefix_id="blk0", token_length=9999, tier=CacheTier.L1_GPU),
     )
     plan = CacheAware().schedule(sample_request, _snapshot(env, cache=cache))
     assert isinstance(plan, ExecutionPlan)

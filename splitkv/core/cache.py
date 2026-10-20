@@ -1,20 +1,40 @@
-"""缓存复用匹配（纯函数）。
+"""缓存前缀匹配（纯函数，Week 3 / 3.2）。
 
-本模块提供"给定请求与缓存观测，算出可复用前缀长度"的纯函数。它是
-"近似缓存感知"（Week 1）与未来"精确缓存感知"（Week 3）的共同入口：
-
-- **Week 1 近似**：读 ``CacheObservation.reusable_tokens`` 的最大值；
-- **Week 3 精确**：按 ``Request.prefix_ids`` 做最长前缀匹配，并把
-  ``reusable_tokens`` 从 ``CacheObservation`` 挪出（它本质是匹配结果，
-  不是驻留观测的固有属性）。
-
-策略只调用这里的函数、不关心实现，因此 Week 3 的改动不触碰策略层
-（见 PRD "Cache model" 与 "Primary seam"）。
+在"缓存驻留条目"（:class:`CacheObservation`，描述某 worker 上某个 block 覆盖
+多少 token）与"某个请求能复用多少 token"之间做匹配。策略与性能模型都调用这里，
+不自行解释缓存字段。
 """
 
 from __future__ import annotations
 
-from .domain import CacheObservation, Request
+from typing import Mapping
+
+from .domain import CacheObservation, CacheReadiness, CacheTier, Request
+
+
+def _matched_prefix(
+    request: Request, observations: tuple[CacheObservation, ...]
+) -> list[CacheObservation]:
+    """按 ``request.prefix_ids`` 的顺序做最长 **leading** 匹配。
+
+    遇到第一个未驻留/失效条目即停止（前缀复用必须是连续的）。返回命中的条目
+    序列（可能覆盖超过 prompt_length，由调用方裁剪）。
+    """
+    by_id = {o.prefix_id: o for o in observations}
+    matched: list[CacheObservation] = []
+    remaining = request.prompt_length
+    for prefix_id in request.prefix_ids:
+        if remaining <= 0:
+            break
+        obs = by_id.get(prefix_id)
+        if obs is None or obs.readiness in (
+            CacheReadiness.EVICTING,
+            CacheReadiness.UNKNOWN,
+        ):
+            break
+        matched.append(obs)
+        remaining -= obs.token_length
+    return matched
 
 
 def reusable_tokens(
@@ -22,21 +42,34 @@ def reusable_tokens(
 ) -> int:
     """返回 request 前缀在给定观测集合（通常属于同一 worker）中可复用的 token 数。
 
-    Args:
-        request: 待匹配的请求，携带 ``prefix_ids``（有序 token-block hash）。
-        observations: 某个 worker 的缓存观测集合。
-
-    Returns:
-        可复用的头部 token 数；无任何命中时返回 0。
-
-    Week 1 近似实现（占位，待实现）：
-        取 observations 中 ``reusable_tokens`` 字段的最大值；无观测或字段
-        均为 None 时返回 0。
-
-    Week 3 精确实现（替换上面的近似）：
-        按 request.prefix_ids 的顺序，与 observations 中驻留的 block 做最长
-        前缀匹配，累加匹配到的 token 数。届时 CacheObservation 需要表达
-        "驻留 block 覆盖多少 token"（``reusable_tokens`` 从驻留观测中移除，
-        改为匹配函数的返回值）。
+    精确、有序、连续前缀匹配；无命中返回 0。
     """
-    raise NotImplementedError
+    remaining = request.prompt_length
+    total = 0
+    for obs in _matched_prefix(request, observations):
+        take = min(obs.token_length, remaining)
+        total += take
+        remaining -= take
+        if remaining <= 0:
+            break
+    return total
+
+
+def cache_readiness_seconds(
+    request: Request,
+    observations: tuple[CacheObservation, ...],
+    restore_s: Mapping[CacheTier, float],
+) -> float:
+    """返回复用匹配前缀所需的 prefetch 等待（命中条目中最大的 restore 时延）。
+
+    L1 且非 PREFETCHING 的条目视为即时（0 时延）；L2/L3 或 PREFETCHING 走
+    ``restore_s`` 对应时延。
+    """
+    matched = _matched_prefix(request, observations)
+    delays = [
+        restore_s.get(obs.tier, 0.0)
+        for obs in matched
+        if obs.tier is not CacheTier.L1_GPU
+        or obs.readiness is CacheReadiness.PREFETCHING
+    ]
+    return max(delays, default=0.0)

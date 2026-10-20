@@ -26,12 +26,14 @@ from __future__ import annotations
 
 import heapq
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Optional
 
 from ..core.domain import (
     CacheObservation,
+    CacheReadiness,
+    CacheTier,
     ClusterSnapshot,
     ExecutionPlan,
     HealthStatus,
@@ -65,6 +67,10 @@ class EventKind(str, Enum):
     LEASE_EXPIRY = "lease_expiry"
     CANCEL_REQUEST = "cancel_request"  # 外部取消 / 超时（2.4）
     WORKER_FAILURE = "worker_failure"  # 故障注入（2.5）
+
+
+# 三级缓存层级顺序（L1 -> L2 -> L3），用于 LRU 降级
+_CACHE_TIERS = (CacheTier.L1_GPU, CacheTier.L2_CPU, CacheTier.L3_EXTERNAL)
 
 
 class Metrics:
@@ -253,6 +259,9 @@ class Simulator:
             for wid, w in self.workers.items()
         }
         self.cache_entries: dict[tuple[str, str], CacheObservation] = {}
+        # LRU 时间戳：key=(worker_id, prefix_id) -> 最近访问时间
+        self._cache_lru: dict[tuple[str, str], Timestamp] = {}
+        self._cache_generation: int = 0
 
         self.requests: dict[str, RequestState] = {}
         self.reservations: dict[str, Reservation] = {}
@@ -436,6 +445,8 @@ class Simulator:
         if req_state is None:
             return
         req_state.prefill_end = self.now
+        # 缓存准入：prefill 完成，前缀 KV 现已驻留该 prefill worker
+        self._admit_prefix(req_state.prefill_worker_id, req_state.request)
         req_state.state = LifecycleState.TRANSFERRING
         p_worker = self.workers[req_state.prefill_worker_id]
         d_worker = self.workers[req_state.decode_worker_id]
@@ -602,6 +613,84 @@ class Simulator:
             if link.src_id == src_id and link.dst_id == dst_id:
                 return link
         return None
+
+    # ---- 三级缓存模型（3.1）----
+
+    def _tier_capacity(self, tier: CacheTier) -> int:
+        cc = self.env.cache_config
+        if tier is CacheTier.L1_GPU:
+            return cc.l1_capacity_blocks
+        if tier is CacheTier.L2_CPU:
+            return cc.l2_capacity_blocks
+        return cc.l3_capacity_blocks
+
+    def _entries_in_tier(self, worker_id: str, tier: CacheTier) -> list[str]:
+        return [
+            prefix_id
+            for (wid, prefix_id), obs in self.cache_entries.items()
+            if wid == worker_id and obs.tier is tier
+        ]
+
+    def _make_room(self, worker_id: str, tier: CacheTier) -> bool:
+        """确保该 tier 有空位；满则把 LRU 条目降级到下一级（L3 满则淘汰）。"""
+        capacity = self._tier_capacity(tier)
+        if capacity <= 0:
+            return False
+        while len(self._entries_in_tier(worker_id, tier)) >= capacity:
+            entries = self._entries_in_tier(worker_id, tier)
+            if not entries:
+                return False
+            victim = min(
+                entries, key=lambda pid: self._cache_lru.get((worker_id, pid), 0.0)
+            )
+            key = (worker_id, victim)
+            obs = self.cache_entries[key]
+            idx = _CACHE_TIERS.index(tier)
+            next_tier = _CACHE_TIERS[idx + 1] if idx + 1 < len(_CACHE_TIERS) else None
+            if next_tier is not None and self._make_room(worker_id, next_tier):
+                self.cache_entries[key] = replace(
+                    obs,
+                    tier=next_tier,
+                    generation=obs.generation + 1,
+                    observed_at=self.now,
+                )
+                self._cache_lru[key] = self.now
+            else:
+                del self.cache_entries[key]
+                self._cache_lru.pop(key, None)
+        return True
+
+    def _insert_cache_entry(
+        self, worker_id: str, prefix_id: str, token_length: int
+    ) -> None:
+        key = (worker_id, prefix_id)
+        if key in self.cache_entries:
+            self._cache_lru[key] = self.now  # touch：更新 LRU
+            return
+        if not self._make_room(worker_id, CacheTier.L1_GPU):
+            return  # 无缓存容量
+        self._cache_generation += 1
+        self.cache_entries[key] = CacheObservation(
+            worker_id=worker_id,
+            prefix_id=prefix_id,
+            token_length=token_length,
+            tier=CacheTier.L1_GPU,
+            readiness=CacheReadiness.RESIDENT,
+            generation=self._cache_generation,
+            observed_at=self.now,
+        )
+        self._cache_lru[key] = self.now
+
+    def _admit_prefix(self, worker_id: str, request: Request) -> None:
+        """prefill 完成后，把请求的有序前缀 block 准入到该 worker 的缓存。"""
+        block_tokens = self.perf.kv_block_tokens
+        remaining = request.prompt_length
+        for prefix_id in request.prefix_ids:
+            if remaining <= 0:
+                break
+            token_length = min(block_tokens, remaining)
+            remaining -= token_length
+            self._insert_cache_entry(worker_id, prefix_id, token_length)
 
     def _record_rejection(self, request: Request, rejection: Rejection) -> None:
         """记录拒绝请求的指标并置为终态（走显式资源清理）。"""

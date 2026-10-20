@@ -96,8 +96,14 @@ def _build_link(l: dict[str, Any]) -> Link:
 
 
 def _build_cache(c: dict[str, Any]) -> CacheConfig:
+    l1 = c.get("l1", {})
+    l2 = c.get("l2", {})
+    l3 = c.get("l3", {})
     return CacheConfig(
-        l1_capacity_blocks=c.get("l1", {}).get("capacity_blocks", 0),
-        l2_capacity_blocks=c.get("l2", {}).get("capacity_blocks", 0),
-        l3_capacity_blocks=c.get("l3", {}).get("capacity_blocks", 0),
+        l1_capacity_blocks=l1.get("capacity_blocks", 0),
+        l2_capacity_blocks=l2.get("capacity_blocks", 0),
+        l3_capacity_blocks=l3.get("capacity_blocks", 0),
+        l1_restore_s=l1.get("restore_s", 0.0),
+        l2_restore_s=l2.get("restore_s", 1e-5),
+        l3_restore_s=l3.get("restore_s", 1e-3),
     )

@@ -159,12 +159,14 @@ class CacheObservation:
     """某 worker 缓存中某个前缀条目的观测快照。
 
     携带 tier/readiness/generation/timestamp，使调度能区分不同层级与就绪状态。
-    ``reusable_tokens`` 为 None 表示精确可复用 token 数未知。
+    ``token_length`` 是**该驻留条目覆盖的 token 数**（固有属性）；"对某个请求
+    能复用多少 token"是匹配结果，由 ``core.cache.reusable_tokens()`` 计算，不存
+    在这里。
     """
 
     worker_id: str
     prefix_id: str  # 紧凑前缀标识（token-block hash）
-    reusable_tokens: Optional[int]  # 精确可复用 token 数；未知为 None
+    token_length: int  # 该条目覆盖的 token 数
     tier: CacheTier
     readiness: CacheReadiness = CacheReadiness.UNKNOWN
     size_bytes: int = 0  # 条目字节大小

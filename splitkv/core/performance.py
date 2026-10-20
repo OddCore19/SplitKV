@@ -19,8 +19,9 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from .domain import ClusterSnapshot, Link, PhaseCostEstimate, Request, Worker
+from .domain import CacheTier, ClusterSnapshot, Link, PhaseCostEstimate, Request, Worker
 from .environment import Environment
+from .cache import cache_readiness_seconds, reusable_tokens
 
 # 架构相关常量（Week 4 用真实 profile 校准；将来可移入 Environment/Config）。
 KV_BLOCK_TOKENS = 16
@@ -33,6 +34,8 @@ class PerformanceModel(Protocol):
     实现必须**纯函数、确定性**、无 I/O；结果只由传入的 ``request`` / ``worker``
     / ``link`` / ``snapshot`` / ``env`` 决定。不同推理框架各提供一个实现。
     """
+
+    kv_block_tokens: int  # KV block 的 token 粒度（缓存准入/容量换算共用）
 
     def prefill_seconds(
         self, request: Request, worker: Worker, env: Environment
@@ -147,7 +150,21 @@ class AnalyticPerformanceModel:
             if p_rep and p_rep.queued_prompt_tokens
             else 0.0
         )
-        prefill_compute_s = request.prompt_length / p_rate
+        # 缓存复用：减少 prefill 计算量，并为非 L1 命中计入 prefetch 等待
+        cache_obs = tuple(
+            o for o in snapshot.cache if o.worker_id == prefill_worker.worker_id
+        )
+        reuse = reusable_tokens(request, cache_obs)
+        cache_readiness_s = cache_readiness_seconds(
+            request,
+            cache_obs,
+            {
+                CacheTier.L1_GPU: env.cache_config.l1_restore_s,
+                CacheTier.L2_CPU: env.cache_config.l2_restore_s,
+                CacheTier.L3_EXTERNAL: env.cache_config.l3_restore_s,
+            },
+        )
+        prefill_compute_s = max(0, request.prompt_length - reuse) / p_rate
         kv_transfer_s = self.transfer_seconds(
             request, prefill_worker, decode_worker, link, env
         )
@@ -159,7 +176,7 @@ class AnalyticPerformanceModel:
         )
         return PhaseCostEstimate(
             prefill_queue_s=prefill_queue_s,
-            cache_readiness_s=0.0,
+            cache_readiness_s=cache_readiness_s,
             prefill_compute_s=prefill_compute_s,
             kv_transfer_s=kv_transfer_s,
             decode_queue_s=decode_queue_s,

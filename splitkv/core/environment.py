@@ -34,11 +34,17 @@ class DeviceSpec:
 
 @dataclass(frozen=True, slots=True)
 class CacheConfig:
-    """三级缓存的静态容量（Week 3 才被消费；先声明容量，不装命中条目）。"""
+    """三级缓存的静态容量与 restore 时延（Week 3 使用）。
+
+    ``restore_s`` 表示从该级恢复/预取到可用所需的时延；L1 通常为 0（已在 GPU）。
+    """
 
     l1_capacity_blocks: int = 0  # GPU 显存内
     l2_capacity_blocks: int = 0  # CPU 内存内
     l3_capacity_blocks: int = 0  # 外部存储
+    l1_restore_s: float = 0.0
+    l2_restore_s: float = 1e-5  # 10 us
+    l3_restore_s: float = 1e-3  # 1 ms
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,7 +17,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..core.cache import cache_readiness_seconds, reusable_tokens
 from ..core.domain import (
+    CacheTier,
     ClusterSnapshot,
     DecisionBreakdown,
     ExecutionPlan,
@@ -99,10 +101,30 @@ class JointPD(SchedulingPolicy):
             )
 
         score, p_id, d_id, costs = best
+        cache_obs = tuple(o for o in snapshot.cache if o.worker_id == p_id)
+        reuse = reusable_tokens(request, cache_obs)
+        readiness = cache_readiness_seconds(
+            request,
+            cache_obs,
+            {
+                CacheTier.L1_GPU: self.env.cache_config.l1_restore_s,
+                CacheTier.L2_CPU: self.env.cache_config.l2_restore_s,
+                CacheTier.L3_EXTERNAL: self.env.cache_config.l3_restore_s,
+            },
+        )
+        if reuse == 0:
+            action = ReuseAction.RECOMPUTE
+        elif readiness > 0:
+            action = ReuseAction.PREFETCH
+        else:
+            action = ReuseAction.REUSE
+
         return ExecutionPlan(
             prefill_worker_id=p_id,
             decode_worker_id=d_id,
-            reuse_action=ReuseAction.RECOMPUTE,
+            reuse_action=action,
+            reusable_tokens=reuse,
+            prefix_source_worker_id=p_id if reuse > 0 else None,
             phase_costs=costs,
             breakdown=DecisionBreakdown(
                 feasible_candidates=feasible,

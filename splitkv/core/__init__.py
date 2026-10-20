@@ -27,7 +27,7 @@ from .domain import (
 )
 from .interface import SchedulingDecision, SchedulingPolicy
 from .environment import CacheConfig, DeviceSpec, Environment
-from .cache import reusable_tokens
+from .cache import cache_readiness_seconds, reusable_tokens
 from .performance import AnalyticPerformanceModel, PerformanceModel
 
 __all__ = [
@@ -57,5 +57,6 @@ __all__ = [
     "Worker",
     "WorkerReport",
     "WorkerRole",
+    "cache_readiness_seconds",
     "reusable_tokens",
 ]
