@@ -63,6 +63,7 @@ class EventKind(str, Enum):
     TRANSFER_COMPLETE = "transfer_complete"
     DECODE_COMPLETE = "decode_complete"
     LEASE_EXPIRY = "lease_expiry"
+    CANCEL_REQUEST = "cancel_request"  # 外部取消 / 超时（2.4）
 
 
 class Metrics:
@@ -79,6 +80,7 @@ class Event:
     - ``seq``：全局单调递增的事件序号，用于同一 ``time`` 下的确定性 tiebreak。
     - ``kind``：事件类型。
     - ``request_id``：关联请求 id；无请求的事件（如某些 lease expiry）可为 None。
+    - ``generation``：尝试代际；handler 用它丢弃陈旧事件（重试后旧事件不得生效）。
     - ``payload``：额外数据，如 arrival 事件的 :class:`Request` 对象。
     """
 
@@ -86,6 +88,7 @@ class Event:
     seq: int
     kind: EventKind
     request_id: Optional[str]
+    generation: int = 0
     payload: Any = None
 
     def __lt__(self, other: Event) -> bool:
@@ -110,13 +113,10 @@ class EventQueue:
         kind: EventKind,
         request_id: Optional[str] = None,
         payload: Any = None,
+        generation: int = 0,
     ) -> None:
-        """插入事件，自动分配全局递增的 seq。
-
-        提示：构造 ``Event(time, self._seq, kind, request_id, payload)``，
-        ``heapq.heappush(self._heap, ev)``，然后 ``self._seq += 1``。
-        """
-        event = Event(time, self._seq, kind, request_id, payload)
+        """插入事件，自动分配全局递增的 seq。"""
+        event = Event(time, self._seq, kind, request_id, generation, payload)
         heapq.heappush(self._heap, event)
         self._seq += 1
 
@@ -219,6 +219,7 @@ class Simulator:
         perf_model: Optional[PerformanceModel] = None,
         seed: int = 0,
         lease_ttl: float = 30.0,
+        request_timeout: Optional[float] = None,
     ) -> None:
         """构造模拟器。
 
@@ -228,6 +229,7 @@ class Simulator:
             perf_model: 性能模型（可插拔，默认最简解析式）。框架差异封装在此。
             seed: 随机种子，保证确定性可复现。
             lease_ttl: decode reservation 的租约时长（秒），供过期回收（2.4）。
+            request_timeout: 请求端到端超时（秒）；None 表示不设超时。
 
         运行态（可变）在事件 handler 中演化，``snapshot()`` 只做投影。
         """
@@ -238,6 +240,7 @@ class Simulator:
         self.queue = EventQueue()
         self.rng = random.Random(seed)
         self.lease_ttl = lease_ttl
+        self.request_timeout = request_timeout
 
         # 静态环境（来自 config loader，运行时不变）
         self.workers: dict[str, Worker] = {w.worker_id: w for w in env.workers}
@@ -261,10 +264,10 @@ class Simulator:
         kind: EventKind,
         request_id: Optional[str] = None,
         payload: Any = None,
+        generation: int = 0,
     ) -> None:
         """在 ``self.now + delay`` 插入一个事件（delay 为相对时间）。"""
-        self.queue.push(self.now + delay, kind, request_id, payload)
-        # raise NotImplementedError
+        self.queue.push(self.now + delay, kind, request_id, payload, generation)
 
     def snapshot(self) -> ClusterSnapshot:
         """把当前运行态打包成不可变快照，供策略做决策。
@@ -322,10 +325,25 @@ class Simulator:
             EventKind.TRANSFER_COMPLETE: self._on_transfer_complete,
             EventKind.DECODE_COMPLETE: self._on_decode_complete,
             EventKind.LEASE_EXPIRY: self._on_lease_expiry,
+            EventKind.CANCEL_REQUEST: self._on_cancel_request,
         }.get(event.kind)
         if handler is None:
             raise ValueError(f"Unknown event kind: {event.kind}")
         handler(event)
+
+    def _live_state(self, event: Event) -> Optional[RequestState]:
+        """返回仍应处理该事件的请求运行态；陈旧/终态事件返回 None。
+
+        重试会递增 generation，因此旧代际的完成/取消事件必须被丢弃。
+        """
+        req_state = self.requests.get(event.request_id) if event.request_id else None
+        if req_state is None:
+            return None
+        if req_state.state is LifecycleState.TERMINAL:
+            return None
+        if event.generation != req_state.generation:
+            return None
+        return req_state
 
     # ---- 事件 handlers：每个负责一次状态迁移，Week 2 再补全 transfer/lease ----
 
@@ -337,10 +355,33 @@ class Simulator:
         ``PREFILL_COMPLETE``；若返回 Rejection 则记录并终止该请求。
         """
         request = event.payload
-        # 注册运行态：后续事件统一用 request_id 从 self.requests 查询
-        self.requests[request.request_id] = RequestState(
-            request=request, arrival_time=self.now
-        )
+        req_state = self.requests.get(request.request_id)
+        if req_state is None:
+            req_state = RequestState(
+                request=request, arrival_time=self.now, generation=event.generation
+            )
+            self.requests[request.request_id] = req_state
+        else:
+            # 重试：保留逻辑身份与原始 arrival_time，重置生命周期并采用新代际
+            req_state.generation = event.generation
+            req_state.state = LifecycleState.QUEUED
+            req_state.prefill_worker_id = None
+            req_state.decode_worker_id = None
+            req_state.prefill_start = None
+            req_state.prefill_end = None
+            req_state.decode_start = None
+            req_state.decode_end = None
+
+        # 可选超时：到点触发取消（2.4）
+        if self.request_timeout is not None:
+            self.schedule(
+                delay=self.request_timeout,
+                kind=EventKind.CANCEL_REQUEST,
+                request_id=request.request_id,
+                payload="timeout",
+                generation=req_state.generation,
+            )
+
         result = self.policy.schedule(request, self.snapshot())
         if isinstance(result, ExecutionPlan):
             # 防 orphan：先在 decode worker 上 commit 预留，成功才启动 prefill
@@ -357,7 +398,6 @@ class Simulator:
                 )
                 return
             # 推进到 prefill 并调度 PREFILL_COMPLETE
-            req_state = self.requests[request.request_id]
             req_state.prefill_worker_id = result.prefill_worker_id
             req_state.decode_worker_id = result.decode_worker_id
             req_state.state = LifecycleState.DECODE_RESERVED  # 预留已 commit
@@ -371,6 +411,7 @@ class Simulator:
                 delay=prefill_time,
                 kind=EventKind.PREFILL_COMPLETE,
                 request_id=request.request_id,
+                generation=req_state.generation,
             )
         elif isinstance(result, Rejection):
             # 记录拒绝并终止请求
@@ -380,7 +421,9 @@ class Simulator:
 
     def _on_prefill_complete(self, event: Event) -> None:
         """prefill 完成 → 进入 TRANSFERRING，调度 KV 传输（``TRANSFER_COMPLETE``）。"""
-        req_state = self.requests[event.request_id]
+        req_state = self._live_state(event)
+        if req_state is None:
+            return
         req_state.prefill_end = self.now
         req_state.state = LifecycleState.TRANSFERRING
         p_worker = self.workers[req_state.prefill_worker_id]
@@ -398,11 +441,14 @@ class Simulator:
             delay=transfer_time,
             kind=EventKind.TRANSFER_COMPLETE,
             request_id=event.request_id,
+            generation=req_state.generation,
         )
 
     def _on_transfer_complete(self, event: Event) -> None:
         """KV 传输完成 → DECODE_READY → DECODING，调度 decode。"""
-        req_state = self.requests[event.request_id]
+        req_state = self._live_state(event)
+        if req_state is None:
+            return
         req_state.state = LifecycleState.DECODE_READY
         req_state.decode_start = self.now
         req_state.state = LifecycleState.DECODING
@@ -413,11 +459,14 @@ class Simulator:
             delay=decode_time,
             kind=EventKind.DECODE_COMPLETE,
             request_id=event.request_id,
+            generation=req_state.generation,
         )
 
     def _on_decode_complete(self, event: Event) -> None:
         """decode 完成：请求进入 terminal，释放资源，记录 TTFT/TPOT 指标。"""
-        req_state = self.requests[event.request_id]
+        req_state = self._live_state(event)
+        if req_state is None:
+            return
         req_state.state = LifecycleState.TERMINAL
         req_state.decode_end = self.now
         # 记录 TTFT/TPOT 指标
@@ -425,9 +474,27 @@ class Simulator:
         # 显式释放请求持有的所有资源
         self._terminate(event.request_id)
 
+    def _on_cancel_request(self, event: Event) -> None:
+        """取消 / 超时（2.4）：从任意非终态终止请求并清理资源。"""
+        req_state = self._live_state(event)
+        if req_state is None:
+            return
+        outcome = event.payload if isinstance(event.payload, str) else "cancelled"
+        req_state.state = LifecycleState.TERMINAL
+        self._record_terminated(req_state, outcome)
+        self._terminate(event.request_id)
+
     def _on_lease_expiry(self, event: Event) -> None:
-        """租约过期（Week 2）：回收过期 reservation，释放 KV 容量。"""
-        raise NotImplementedError
+        """租约过期（2.4）：回收过期 reservation，并终止无法继续的请求。"""
+        req_state = self._live_state(event)
+        if req_state is None:
+            return
+        reservation = self.reservations.get(event.request_id)
+        if reservation is None or reservation.lease_expires_at > self.now:
+            return  # 已被正常释放，或尚未真正过期
+        req_state.state = LifecycleState.TERMINAL
+        self._record_terminated(req_state, "lease_expired")
+        self._terminate(event.request_id)
 
     # ---- reservation 生命周期（2.2）：防 orphan 的系统不变量 ----
 
@@ -445,12 +512,21 @@ class Simulator:
         if wst.free_kv_blocks is None or wst.free_kv_blocks < need:
             return False
         wst.free_kv_blocks -= need
+        generation = self.requests[request.request_id].generation
+        lease_expires_at = self.now + self.lease_ttl
         self.reservations[request.request_id] = Reservation(
             request_id=request.request_id,
-            generation=self.requests[request.request_id].generation,
+            generation=generation,
             decode_worker_id=plan.decode_worker_id,
             kv_blocks=need,
-            lease_expires_at=self.now + self.lease_ttl,
+            lease_expires_at=lease_expires_at,
+        )
+        # 到期若仍未被正常释放，则回收（2.4）
+        self.schedule(
+            delay=self.lease_ttl,
+            kind=EventKind.LEASE_EXPIRY,
+            request_id=request.request_id,
+            generation=generation,
         )
         return True
 
@@ -472,6 +548,25 @@ class Simulator:
         """
         self._release_reservation(request_id)
 
+    def _retry(self, request_id: str) -> None:
+        """重试：释放旧代际资源、递增 generation、重新入队 arrival（2.4）。
+
+        旧代际的完成/取消事件因 generation 不匹配会被 :meth:`_live_state` 丢弃。
+        """
+        req_state = self.requests.get(request_id)
+        if req_state is None or req_state.state is LifecycleState.TERMINAL:
+            return
+        self._terminate(request_id)
+        req_state.generation += 1
+        req_state.state = LifecycleState.QUEUED
+        self.schedule(
+            delay=0.0,
+            kind=EventKind.REQUEST_ARRIVAL,
+            request_id=request_id,
+            payload=req_state.request,
+            generation=req_state.generation,
+        )
+
     def _find_link(self, src_id: str, dst_id: str) -> Optional[Link]:
         """查找 ``src_id -> dst_id`` 的链路；无则返回 None。"""
         for link in self.links:
@@ -492,6 +587,16 @@ class Simulator:
             )
         )
         self._terminate(request.request_id)
+
+    def _record_terminated(self, req_state: RequestState, outcome: str) -> None:
+        """记录非正常结束（取消 / 超时 / 租约过期）的指标。"""
+        self.metrics.completions.append(
+            CompletionRecord(
+                request_id=req_state.request.request_id,
+                outcome=outcome,
+                arrival_time=req_state.arrival_time,
+            )
+        )
 
     def _record_completion(self, req_state: RequestState) -> None:
         """记录完成请求的指标。
