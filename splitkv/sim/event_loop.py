@@ -64,6 +64,7 @@ class EventKind(str, Enum):
     DECODE_COMPLETE = "decode_complete"
     LEASE_EXPIRY = "lease_expiry"
     CANCEL_REQUEST = "cancel_request"  # 外部取消 / 超时（2.4）
+    WORKER_FAILURE = "worker_failure"  # 故障注入（2.5）
 
 
 class Metrics:
@@ -318,6 +319,15 @@ class Simulator:
             self._dispatch(event)
         self.now = until
 
+    def inject_worker_failure(self, worker_id: str) -> None:
+        """故障注入（2.5）：在 ``now`` 触发一个 worker 故障事件。"""
+        self.schedule(
+            delay=0.0,
+            kind=EventKind.WORKER_FAILURE,
+            request_id=None,
+            payload=worker_id,
+        )
+
     def _dispatch(self, event: Event) -> None:
         handler = {
             EventKind.REQUEST_ARRIVAL: self._on_request_arrival,
@@ -326,6 +336,7 @@ class Simulator:
             EventKind.DECODE_COMPLETE: self._on_decode_complete,
             EventKind.LEASE_EXPIRY: self._on_lease_expiry,
             EventKind.CANCEL_REQUEST: self._on_cancel_request,
+            EventKind.WORKER_FAILURE: self._on_worker_failure,
         }.get(event.kind)
         if handler is None:
             raise ValueError(f"Unknown event kind: {event.kind}")
@@ -495,6 +506,24 @@ class Simulator:
         req_state.state = LifecycleState.TERMINAL
         self._record_terminated(req_state, "lease_expired")
         self._terminate(event.request_id)
+
+    def _on_worker_failure(self, event: Event) -> None:
+        """worker 故障（2.5）：标记 unhealthy，并清理所有受影响请求。
+
+        任一处于 prefill / transfer / decode 的请求，只要其 prefill 或 decode
+        worker 是故障 worker，就以 ``worker_failed`` 终止并释放资源。
+        """
+        worker_id = event.payload
+        wst = self.worker_state.get(worker_id)
+        if wst is not None:
+            wst.health = HealthStatus.UNHEALTHY
+        for request_id, req_state in list(self.requests.items()):
+            if req_state.state is LifecycleState.TERMINAL:
+                continue
+            if worker_id in (req_state.prefill_worker_id, req_state.decode_worker_id):
+                req_state.state = LifecycleState.TERMINAL
+                self._record_terminated(req_state, "worker_failed")
+                self._terminate(request_id)
 
     # ---- reservation 生命周期（2.2）：防 orphan 的系统不变量 ----
 
