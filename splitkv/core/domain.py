@@ -78,6 +78,7 @@ class RejectionReason(str, Enum):
     CIRCUIT_BREAKER_OPEN = "circuit_breaker_open"
     DEADLINE_EXCEEDED = "deadline_exceeded"
     POLICY_CONSTRAINT = "policy_constraint"
+    NO_LINK = "no_link"  # P→D 无可用传输链路（2.6）
 
 
 class LifecycleState(str, Enum):
@@ -271,10 +272,15 @@ class ExecutionPlan:
 
 @dataclass(frozen=True, slots=True)
 class Rejection:
-    """带类型的拒绝结果（见 PRD "Primary seam"）。"""
+    """带类型的拒绝结果（见 PRD "Primary seam"）。
+
+    ``breakdown`` 携带可解释信息（可行候选数、被拒原因、人类可读理由），
+    与 ``ExecutionPlan.breakdown`` 对称——拒绝也是一次决策（2.6）。
+    """
 
     reason: RejectionReason
     detail: str = ""  # 补充说明，便于诊断
+    breakdown: DecisionBreakdown = field(default_factory=DecisionBreakdown)
 
 
 @dataclass(frozen=True, slots=True)

@@ -63,8 +63,9 @@ class JointPD(SchedulingPolicy):
         self.config = config
 
     def schedule(self, request: Request, snapshot: ClusterSnapshot) -> SchedulingDecision:
-        p_workers = self._feasible_prefill(snapshot)
-        d_workers = self._feasible_decode(request, snapshot)
+        p_workers, rejected = self._feasible_prefill(snapshot)
+        d_workers, d_rejected = self._feasible_decode(request, snapshot)
+        rejected |= d_rejected
 
         best: tuple[float, str, str, PhaseCostEstimate] | None = None
         feasible = 0
@@ -73,6 +74,7 @@ class JointPD(SchedulingPolicy):
             for d in d_workers:
                 link = find_link(snapshot, p.worker_id, d.worker_id)
                 if link is None:
+                    rejected.add(RejectionReason.NO_LINK)
                     continue  # 无链路 = 该 pair 不可行
                 costs = self.perf.phase_costs(request, p, d, link, snapshot, self.env)
                 score = (
@@ -83,10 +85,17 @@ class JointPD(SchedulingPolicy):
                 if best is None or score < best[0]:
                     best = (score, p.worker_id, d.worker_id, costs)
 
+        reasons = tuple(sorted(rejected, key=lambda r: r.value))
+
         if best is None:
             return Rejection(
                 reason=RejectionReason.NO_FEASIBLE_PAIR,
                 detail="no feasible P/D pair (health / capacity / link)",
+                breakdown=DecisionBreakdown(
+                    feasible_candidates=0,
+                    rejected_reasons=reasons,
+                    reason="joint_pd: no feasible pair",
+                ),
             )
 
         score, p_id, d_id, costs = best
@@ -97,31 +106,44 @@ class JointPD(SchedulingPolicy):
             phase_costs=costs,
             breakdown=DecisionBreakdown(
                 feasible_candidates=feasible,
-                reason=f"joint_pd: {p_id}/{d_id} score={score:.4f}s",
+                rejected_reasons=reasons,
+                reason=(
+                    f"joint_pd: {p_id}/{d_id} "
+                    f"score={score:.4f}s total={costs.total_s:.4f}s"
+                ),
             ),
         )
 
-    def _feasible_prefill(self, snapshot: ClusterSnapshot) -> list[Worker]:
-        """健康（非 UNHEALTHY）的 prefill worker。"""
+    def _feasible_prefill(
+        self, snapshot: ClusterSnapshot
+    ) -> tuple[list[Worker], set[RejectionReason]]:
+        """健康（非 UNHEALTHY）的 prefill worker，及被拒原因集合。"""
         reports = report_index(snapshot)
         result: list[Worker] = []
+        rejected: set[RejectionReason] = set()
         for w in workers_of_role(snapshot, WorkerRole.PREFILL):
             rep = reports.get(w.worker_id)
             if rep is not None and rep.health is HealthStatus.UNHEALTHY:
+                rejected.add(RejectionReason.UNHEALTHY_WORKER)
                 continue
             result.append(w)
-        return result
+        return result, rejected
 
-    def _feasible_decode(self, request: Request, snapshot: ClusterSnapshot) -> list[Worker]:
+    def _feasible_decode(
+        self, request: Request, snapshot: ClusterSnapshot
+    ) -> tuple[list[Worker], set[RejectionReason]]:
         """健康且空闲 KV 足够的 decode worker（未知按不安全处理）。"""
         reports = report_index(snapshot)
         required = self.perf.required_blocks(request)
         result: list[Worker] = []
+        rejected: set[RejectionReason] = set()
         for w in workers_of_role(snapshot, WorkerRole.DECODE):
             rep = reports.get(w.worker_id)
             if rep is not None and rep.health is HealthStatus.UNHEALTHY:
+                rejected.add(RejectionReason.UNHEALTHY_WORKER)
                 continue
             if rep is None or rep.free_kv_blocks is None or rep.free_kv_blocks < required:
+                rejected.add(RejectionReason.OVER_CAPACITY)
                 continue
             result.append(w)
-        return result
+        return result, rejected
