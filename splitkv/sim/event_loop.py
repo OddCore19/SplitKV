@@ -40,6 +40,7 @@ from ..core.domain import (
     Rejection,
     RejectionReason,
     Request,
+    Reservation,
     Timestamp,
     Worker,
     WorkerReport,
@@ -217,6 +218,7 @@ class Simulator:
         env: Environment,
         perf_model: Optional[PerformanceModel] = None,
         seed: int = 0,
+        lease_ttl: float = 30.0,
     ) -> None:
         """构造模拟器。
 
@@ -225,6 +227,7 @@ class Simulator:
             env: 部署环境（来自 config loader，静态，运行时不变）。
             perf_model: 性能模型（可插拔，默认最简解析式）。框架差异封装在此。
             seed: 随机种子，保证确定性可复现。
+            lease_ttl: decode reservation 的租约时长（秒），供过期回收（2.4）。
 
         运行态（可变）在事件 handler 中演化，``snapshot()`` 只做投影。
         """
@@ -234,22 +237,22 @@ class Simulator:
         self.now: Timestamp = 0.0
         self.queue = EventQueue()
         self.rng = random.Random(seed)
+        self.lease_ttl = lease_ttl
 
         # 静态环境（来自 config loader，运行时不变）
         self.workers: dict[str, Worker] = {w.worker_id: w for w in env.workers}
         self.links: list[Link] = list(env.links)
 
-        # 动态运行态：为每个静态 worker 初始化一个 WorkerState
+        # 动态运行态：free_kv_blocks 用 Worker.max_kv_blocks 初始化（decode 容量）
         self.worker_state: dict[str, WorkerState] = {
-            wid: WorkerState() for wid in self.workers
+            wid: WorkerState(free_kv_blocks=w.max_kv_blocks)
+            for wid, w in self.workers.items()
         }
         self.cache_entries: dict[tuple[str, str], CacheObservation] = {}
 
-        # Week 2 再填充：self.requests / self.reservations / self.transfers /
-        # self.metrics。RequestState 与 Metrics 类型届时随生命周期/指标一起定义。
-        self.requests = {}
-        self.reservations = {}
-        self.transfers = {}
+        self.requests: dict[str, RequestState] = {}
+        self.reservations: dict[str, Reservation] = {}
+        self.transfers: dict[str, object] = {}
         self.metrics = Metrics()
 
     def schedule(
@@ -340,11 +343,26 @@ class Simulator:
         )
         result = self.policy.schedule(request, self.snapshot())
         if isinstance(result, ExecutionPlan):
+            # 防 orphan：先在 decode worker 上 commit 预留，成功才启动 prefill
+            if not self._commit_reservation(request, result):
+                self._record_rejection(
+                    request,
+                    Rejection(
+                        reason=RejectionReason.OVER_CAPACITY,
+                        detail=(
+                            f"decode worker {result.decode_worker_id} "
+                            "has insufficient/unknown KV capacity"
+                        ),
+                    ),
+                )
+                return
             # 推进到 prefill 并调度 PREFILL_COMPLETE
             req_state = self.requests[request.request_id]
-            req_state.state = LifecycleState.PREFILLING
             req_state.prefill_worker_id = result.prefill_worker_id
             req_state.decode_worker_id = result.decode_worker_id
+            req_state.state = LifecycleState.DECODE_RESERVED  # 预留已 commit
+            # CACHE_LOOKUP 是 Week 3 的缓存查找；这里直通，prefill 立即开始
+            req_state.state = LifecycleState.PREFILLING
             req_state.prefill_start = self.now
             prefill_time = self.perf.prefill_seconds(
                 request, self.workers[result.prefill_worker_id], self.env
@@ -361,27 +379,41 @@ class Simulator:
             raise ValueError(f"Unknown scheduling result: {result}")
 
     def _on_prefill_complete(self, event: Event) -> None:
-        """prefill 完成。
-
-        Week 1 简化版：直接调度 decode（跳过 KV 传输）。
-        Week 2 改为：调度 ``TRANSFER_COMPLETE``，模拟 P→D KV 传输时延。
-        """
+        """prefill 完成 → 进入 TRANSFERRING，调度 KV 传输（``TRANSFER_COMPLETE``）。"""
         req_state = self.requests[event.request_id]
         req_state.prefill_end = self.now
+        req_state.state = LifecycleState.TRANSFERRING
+        p_worker = self.workers[req_state.prefill_worker_id]
+        d_worker = self.workers[req_state.decode_worker_id]
+        link = self._find_link(req_state.prefill_worker_id, req_state.decode_worker_id)
+        # 策略已保证链路存在；防御性回退为 0（异常路径由 2.5 故障注入覆盖）
+        transfer_time = (
+            self.perf.transfer_seconds(
+                req_state.request, p_worker, d_worker, link, self.env
+            )
+            if link is not None
+            else 0.0
+        )
+        self.schedule(
+            delay=transfer_time,
+            kind=EventKind.TRANSFER_COMPLETE,
+            request_id=event.request_id,
+        )
+
+    def _on_transfer_complete(self, event: Event) -> None:
+        """KV 传输完成 → DECODE_READY → DECODING，调度 decode。"""
+        req_state = self.requests[event.request_id]
+        req_state.state = LifecycleState.DECODE_READY
         req_state.decode_start = self.now
-        req_state.state = LifecycleState.DECODING  # TODO: 2.x 添加传输成本
+        req_state.state = LifecycleState.DECODING
         decode_time = self.perf.decode_seconds(
             req_state.request, self.workers[req_state.decode_worker_id], self.env
         )
         self.schedule(
             delay=decode_time,
             kind=EventKind.DECODE_COMPLETE,
-            request_id=event.request_id
+            request_id=event.request_id,
         )
-
-    def _on_transfer_complete(self, event: Event) -> None:
-        """KV 传输完成（Week 2）：提交 reservation，进入 decode-ready。"""
-        raise NotImplementedError
 
     def _on_decode_complete(self, event: Event) -> None:
         """decode 完成：请求进入 terminal，释放资源，记录 TTFT/TPOT 指标。"""
@@ -390,16 +422,67 @@ class Simulator:
         req_state.decode_end = self.now
         # 记录 TTFT/TPOT 指标
         self._record_completion(req_state)
-        # TODO: 2.x 释放 decode 资源
-        # raise NotImplementedError
+        # 显式释放请求持有的所有资源
+        self._terminate(event.request_id)
 
     def _on_lease_expiry(self, event: Event) -> None:
         """租约过期（Week 2）：回收过期 reservation，释放 KV 容量。"""
         raise NotImplementedError
 
+    # ---- reservation 生命周期（2.2）：防 orphan 的系统不变量 ----
+
+    def _commit_reservation(self, request: Request, plan: ExecutionPlan) -> bool:
+        """在 ``plan.decode_worker_id`` 上为 request 预留 KV 容量。
+
+        成功：扣减 ``free_kv_blocks`` 并记录 reservation，返回 True。
+        失败（容量不足或未知）：返回 False。
+
+        调用方**必须在成功后**才启动 prefill——这就是防 orphan 的核心：
+        没有成功预留，就不做昂贵的 prefill 计算。
+        """
+        need = self.perf.required_blocks(request)
+        wst = self.worker_state[plan.decode_worker_id]
+        if wst.free_kv_blocks is None or wst.free_kv_blocks < need:
+            return False
+        wst.free_kv_blocks -= need
+        self.reservations[request.request_id] = Reservation(
+            request_id=request.request_id,
+            generation=self.requests[request.request_id].generation,
+            decode_worker_id=plan.decode_worker_id,
+            kv_blocks=need,
+            lease_expires_at=self.now + self.lease_ttl,
+        )
+        return True
+
+    def _release_reservation(self, request_id: str) -> None:
+        """释放 request 的 decode 预留并归还 KV 容量（幂等，缺失则无操作）。"""
+        reservation = self.reservations.pop(request_id, None)
+        if reservation is None:
+            return
+        wst = self.worker_state[reservation.decode_worker_id]
+        if wst.free_kv_blocks is not None:
+            wst.free_kv_blocks += reservation.kv_blocks
+
+    def _terminate(self, request_id: str) -> None:
+        """显式释放请求持有的所有资源（幂等）。
+
+        这是 PRD 要求的"资源清理是显式的，而非副作用"的落点：completion /
+        rejection / 未来的 cancel / failure 都统一走这里。2.4+ 若有 transfer
+        slot 等资源，也在此回收。
+        """
+        self._release_reservation(request_id)
+
+    def _find_link(self, src_id: str, dst_id: str) -> Optional[Link]:
+        """查找 ``src_id -> dst_id`` 的链路；无则返回 None。"""
+        for link in self.links:
+            if link.src_id == src_id and link.dst_id == dst_id:
+                return link
+        return None
+
     def _record_rejection(self, request: Request, rejection: Rejection) -> None:
-        """记录拒绝请求的指标。"""
+        """记录拒绝请求的指标并置为终态（走显式资源清理）。"""
         req_state = self.requests[request.request_id]
+        req_state.state = LifecycleState.TERMINAL
         self.metrics.completions.append(
             CompletionRecord(
                 request_id=request.request_id,
@@ -408,6 +491,7 @@ class Simulator:
                 arrival_time=req_state.arrival_time,
             )
         )
+        self._terminate(request.request_id)
 
     def _record_completion(self, req_state: RequestState) -> None:
         """记录完成请求的指标。

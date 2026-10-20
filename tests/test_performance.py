@@ -42,3 +42,17 @@ def test_tpot_equals_inverse_decode_rate(env):
     out = 50
     decode_s = model.decode_seconds(Request("a", 10, (), out), w, env)
     assert decode_s / out == pytest.approx(1 / env.devices[w.device].decode_tokens_per_s)
+
+
+def test_transfer_seconds_matches_phase_costs(env, snapshot):
+    """transfer_seconds 是 phase_costs 中 kv_transfer_s 的单一来源。"""
+    model = AnalyticPerformanceModel()
+    p = _prefill_worker(env)
+    d = _decode_worker(env)
+    link = next(
+        l for l in env.links if l.src_id == p.worker_id and l.dst_id == d.worker_id
+    )
+    req = Request("a", 4000, (), 40)
+    direct = model.transfer_seconds(req, p, d, link, env)
+    costs = model.phase_costs(req, p, d, link, snapshot, env)
+    assert costs.kv_transfer_s == pytest.approx(direct)

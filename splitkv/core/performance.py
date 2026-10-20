@@ -46,6 +46,22 @@ class PerformanceModel(Protocol):
         """估算在 ``worker`` 上完成 ``request`` 的 decode 所需秒数。"""
         ...
 
+    def transfer_seconds(
+        self,
+        request: Request,
+        prefill_worker: Worker,
+        decode_worker: Worker,
+        link: Link,
+        env: Environment,
+    ) -> float:
+        """估算 P→D 的 KV 传输所需秒数。
+
+        单独成方法（而非只藏在 ``phase_costs`` 里），便于后续对传输行为
+        （握手、在途争用、分块流水线等）做更细致的建模，也供 Simulator 推进
+        ``TRANSFER_COMPLETE`` 事件时间。
+        """
+        ...
+
     def required_blocks(self, request: Request) -> int:
         """估算 ``request`` 需要占用的 KV block 数（供容量过滤/预留）。"""
         ...
@@ -94,6 +110,19 @@ class AnalyticPerformanceModel:
         rate = env.devices[worker.device].decode_tokens_per_s
         return request.estimated_output_length / rate
 
+    def transfer_seconds(
+        self,
+        request: Request,
+        prefill_worker: Worker,
+        decode_worker: Worker,
+        link: Link,
+        env: Environment,
+    ) -> float:
+        # 目前只按"KV 字节 / 链路带宽 + 固定时延"；worker 参数预留给后续
+        # 更细致的建模（如在途争用、分块流水线、按设备 NIC 差异）。
+        kv_bytes = request.prompt_length * self.kv_bytes_per_token
+        return kv_bytes / link.bandwidth_bytes_per_s + link.latency_s
+
     def required_blocks(self, request: Request) -> int:
         total_tokens = request.prompt_length + request.estimated_output_length
         return (total_tokens + self.kv_block_tokens - 1) // self.kv_block_tokens
@@ -119,9 +148,8 @@ class AnalyticPerformanceModel:
             else 0.0
         )
         prefill_compute_s = request.prompt_length / p_rate
-        kv_transfer_s = (
-            request.prompt_length * self.kv_bytes_per_token / link.bandwidth_bytes_per_s
-            + link.latency_s
+        kv_transfer_s = self.transfer_seconds(
+            request, prefill_worker, decode_worker, link, env
         )
         # decode 排队代理：每个在前的活跃请求约占本请求 1 份输出时长
         decode_queue_s = (
